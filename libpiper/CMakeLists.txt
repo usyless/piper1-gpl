@@ -73,6 +73,8 @@ set(EXTRA_cmn ON CACHE BOOL "" FORCE)
 set(EXTRA_ru ON CACHE BOOL "" FORCE)
 set(ENABLE_TESTS OFF CACHE BOOL "" FORCE)
 
+add_compile_definitions(N_PATH_HOME=4096)
+
 FetchContent_MakeAvailable(espeak_ng_external)
 
 add_compile_definitions(_FILE_OFFSET_BITS=64)

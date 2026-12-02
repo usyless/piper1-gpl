@@ -1,5 +1,7 @@
 #include "piper.hpp"
 
+#include <algorithm>
+#include <filesystem>
 #include <fstream>
 #include "json.hpp"
 #include "onnxruntime_cxx_api.h"
@@ -16,16 +18,61 @@ inline Ort::Env& get_ort_env() {
 
 namespace piper {
 
-inline std::optional<Phoneme> get_codepoint(const std::string& s) {
-    auto view = una::views::utf8(s);
-    auto it = view.begin();
+namespace {
 
-    if (it != view.end()) {
-        return *it;
+constexpr int64_t STREAM_CONTEXT_FRAMES = 12;
+constexpr int64_t STREAM_FIRST_CHUNK_FRAMES = 32;
+constexpr int64_t STREAM_MIN_CHUNK_FRAMES = 24;
+constexpr int64_t STREAM_MAX_CHUNK_FRAMES = 256;
+constexpr double STREAM_BUFFER_SHARE = 0.5;
+
+std::vector<Phoneme> utf8_to_codepoints(const std::string& s) {
+    std::vector<Phoneme> codepoints;
+    for (auto cp : una::views::utf8(s)) {
+        codepoints.push_back(cp);
+    }
+    return codepoints;
+}
+
+// <dir>/<stem>.<part><ext> for <dir>/<stem><ext> (works for both .onnx and .ort)
+std::filesystem::path split_model_path(const std::filesystem::path& model_path,
+                                       const std::string_view part) {
+    return model_path.parent_path() /
+           (model_path.stem().string() + "." + std::string{part} + model_path.extension().string());
+}
+
+std::vector<float> tensor_as_floats(const Ort::Value& tensor) {
+    const auto type_and_shape = tensor.GetTensorTypeAndShapeInfo();
+    const auto count = static_cast<std::size_t>(type_and_shape.GetElementCount());
+    std::vector<float> values(count);
+    if (type_and_shape.GetElementType() == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16) {
+        const auto* data = tensor.GetTensorData<Ort::Float16_t>();
+        for (std::size_t i = 0; i < count; ++i) {
+            values[i] = static_cast<float>(data[i]);
+        }
+    } else {
+        const auto* data = tensor.GetTensorData<float>();
+        std::copy(data, data + count, values.begin());
+    }
+    return values;
+}
+
+int64_t stream_next_chunk_frames(const Synthesizer::StreamState& state) {
+    if (!state.started || state.seconds_per_frame <= 0.0) {
+        return STREAM_FIRST_CHUNK_FRAMES;
     }
 
-    return std::nullopt;
+    const double elapsed =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - state.start_time).count();
+    const double buffered = state.audio_seconds - elapsed;
+    const double budget_frames = STREAM_BUFFER_SHARE * buffered / state.seconds_per_frame;
+
+    return std::clamp<int64_t>(
+        static_cast<int64_t>(budget_frames) - (2 * STREAM_CONTEXT_FRAMES),
+        STREAM_MIN_CHUNK_FRAMES, STREAM_MAX_CHUNK_FRAMES);
 }
+
+} // namespace
 
 using json = nlohmann::json;
 
@@ -62,18 +109,35 @@ std::unique_ptr<Synthesizer> Synthesizer::create(const std::string& model_path, 
         }
     }
 
-    // phoneme to [id] map
-    // Maps phonemes to one or more phoneme ids (required).
+    // phoneme to [id] maps
+    // Single-codepoint phonemes go into phoneme_id_map (fast path);
+    // multi-codepoint phonemes (e.g. diphthongs) go into multi_phoneme_id_map
+    // so they cannot fold onto their first codepoint.
     if (config.contains("phoneme_id_map")) {
         const auto& phoneme_id_map_value = config.at("phoneme_id_map");
         for (const auto& from_phoneme_item : phoneme_id_map_value.items()) {
-            const auto from_codepoint = get_codepoint(from_phoneme_item.key());
-            if (!from_codepoint) continue;
+            auto codepoints = utf8_to_codepoints(from_phoneme_item.key());
+            if (codepoints.empty()) continue;
 
-            auto& from_codepoint_map = synth.phoneme_id_map[*from_codepoint];
-
+            std::vector<PhonemeId> ids;
             for (const auto& to_id_value : from_phoneme_item.value()) {
-                from_codepoint_map.emplace_back(to_id_value.get<PhonemeId>());
+                ids.emplace_back(to_id_value.get<PhonemeId>());
+            }
+
+            if (codepoints.size() == 1) {
+                synth.phoneme_id_map[codepoints[0]] = std::move(ids);
+            } else {
+                synth.multi_phoneme_id_map[std::move(codepoints)] = std::move(ids);
+            }
+        }
+    }
+
+    if (config.contains("vowel_clusters") && config.at("vowel_clusters").is_array()) {
+        for (const auto& cluster_val : config.at("vowel_clusters")) {
+            if (!cluster_val.is_string()) continue;
+            auto cluster = utf8_to_codepoints(cluster_val.get<std::string>());
+            if (cluster.size() > 1) {
+                synth.vowel_clusters.emplace_back(std::move(cluster));
             }
         }
     }
@@ -110,7 +174,25 @@ std::unique_ptr<Synthesizer> Synthesizer::create(const std::string& model_path, 
         synth.session_options.SetIntraOpNumThreads((int)std::thread::hardware_concurrency());
     }
 
-    synth.session = std::make_unique<Ort::Session>(get_ort_env(), model_path.c_str(), synth.session_options);
+    const std::filesystem::path model_fs_path{model_path};
+    const auto encoder_path = split_model_path(model_fs_path, "encoder");
+    const auto decoder_path = split_model_path(model_fs_path, "decoder");
+
+    std::error_code ec;
+    if (std::filesystem::exists(encoder_path, ec) && !ec &&
+        std::filesystem::exists(decoder_path, ec) && !ec) {
+        // The full model is not needed when the split model is available
+        synth.encoder_session = std::make_unique<Ort::Session>(
+            get_ort_env(), encoder_path.c_str(), synth.session_options);
+        synth.decoder_session = std::make_unique<Ort::Session>(
+            get_ort_env(), decoder_path.c_str(), synth.session_options);
+        synth.stream_z_type = synth.decoder_session->GetInputTypeInfo(0)
+                                  .GetTensorTypeAndShapeInfo()
+                                  .GetElementType();
+    } else {
+        synth.session = std::make_unique<Ort::Session>(
+            get_ort_env(), model_path.c_str(), synth.session_options);
+    }
 
     return synth_ptr;
 
@@ -192,47 +274,96 @@ bool Synthesizer::start(const std::string& text, phoneme_id_queue_t& phoneme_id_
         #endif
 
         auto phonemes_norm = una::norm::to_nfd_utf8(phonemes_str);
-        auto phonemes_range = una::ranges::utf8_view{phonemes_norm};
-        auto phonemes_iter = phonemes_range.begin();
-        auto phonemes_end = phonemes_range.end();
+
+        auto emit_ids = [&](Phoneme phoneme, const std::vector<PhonemeId>& ids) {
+            for (auto id : ids) {
+                #ifdef LIBPIPER_FULL_AUDIOCHUNK
+                sentence_codepoints.push_back(phoneme);
+                #endif
+                sentence_ids.push_back(id);
+
+                #ifdef LIBPIPER_FULL_AUDIOCHUNK
+                sentence_codepoints.push_back(phoneme);
+                #endif
+                sentence_ids.push_back(ID_PAD);
+
+                #ifdef LIBPIPER_FULL_AUDIOCHUNK
+                sentence_codepoints.push_back(PHONEME_SEPARATOR);
+                #endif
+            }
+        };
 
         // Filter out (lang) switch (flags).
         // These surround words from languages other than the current voice.
         bool in_lang_flag = false;
-        while (phonemes_iter != phonemes_end) {
-            auto phoneme = *phonemes_iter;
+        if (this->vowel_clusters.empty()) {
+            auto phonemes_range = una::ranges::utf8_view{phonemes_norm};
+            auto phonemes_iter = phonemes_range.begin();
+            auto phonemes_end = phonemes_range.end();
 
-            if (in_lang_flag) {
-                if (phoneme == U')') {
-                    // End of (lang) switch
-                    in_lang_flag = false;
+            while (phonemes_iter != phonemes_end) {
+                auto phoneme = *phonemes_iter;
+
+                if (in_lang_flag) {
+                    if (phoneme == U')') {
+                        // End of (lang) switch
+                        in_lang_flag = false;
+                    }
+                } else if (phoneme == U'(') {
+                    // Start of (lang) switch
+                    in_lang_flag = true;
+                } else {
+                    // Look up ids
+                    auto ids_for_phoneme = this->phoneme_id_map.find(phoneme);
+                    if (ids_for_phoneme != this->phoneme_id_map.end()) {
+                        emit_ids(phoneme, ids_for_phoneme->second);
+                    }
                 }
-            } else if (phoneme == U'(') {
-                // Start of (lang) switch
-                in_lang_flag = true;
-            } else {
-                // Look up ids
-                auto ids_for_phoneme = this->phoneme_id_map.find(phoneme);
-                if (ids_for_phoneme != this->phoneme_id_map.end()) {
-                    for (auto id : ids_for_phoneme->second) {
-                        #ifdef LIBPIPER_FULL_AUDIOCHUNK
-                        sentence_codepoints.push_back(phoneme);
-                        #endif
-                        sentence_ids.push_back(id);
 
-                        #ifdef LIBPIPER_FULL_AUDIOCHUNK
-                        sentence_codepoints.push_back(phoneme);
-                        #endif
-                        sentence_ids.push_back(ID_PAD);
+                ++phonemes_iter;
+            }
+        } else {
+            auto codepoints = utf8_to_codepoints(phonemes_norm);
+            std::size_t i = 0;
+            while (i < codepoints.size()) {
+                auto phoneme = codepoints[i];
 
-                        #ifdef LIBPIPER_FULL_AUDIOCHUNK
-                        sentence_codepoints.push_back(PHONEME_SEPARATOR);
-                        #endif
+                if (in_lang_flag) {
+                    if (phoneme == U')') {
+                        in_lang_flag = false;
+                    }
+                    ++i;
+                } else if (phoneme == U'(') {
+                    in_lang_flag = true;
+                    ++i;
+                } else {
+                    const std::vector<Phoneme>* matched_cluster = nullptr;
+                    std::size_t token_len = 1;
+                    for (const auto& cluster : this->vowel_clusters) {
+                        if (cluster.size() > token_len &&
+                            i + cluster.size() <= codepoints.size() &&
+                            std::equal(cluster.begin(), cluster.end(),
+                                       codepoints.begin() + static_cast<std::ptrdiff_t>(i))) {
+                            matched_cluster = &cluster;
+                            token_len = cluster.size();
+                        }
+                    }
+
+                    if (matched_cluster != nullptr) {
+                        auto ids_for_phoneme = this->multi_phoneme_id_map.find(*matched_cluster);
+                        if (ids_for_phoneme != this->multi_phoneme_id_map.end()) {
+                            emit_ids(phoneme, ids_for_phoneme->second);
+                        }
+                        i += token_len;
+                    } else {
+                        auto ids_for_phoneme = this->phoneme_id_map.find(phoneme);
+                        if (ids_for_phoneme != this->phoneme_id_map.end()) {
+                            emit_ids(phoneme, ids_for_phoneme->second);
+                        }
+                        ++i;
                     }
                 }
             }
-
-            phonemes_iter++;
         }
 
         #ifdef LIBPIPER_FULL_AUDIOCHUNK
@@ -243,9 +374,174 @@ bool Synthesizer::start(const std::string& text, phoneme_id_queue_t& phoneme_id_
         sentence_codepoints.push_back(PHONEME_SEPARATOR);
         #endif
 
-        phoneme_id_queue.emplace_back(sentence_codepoints, std::move(sentence_ids));
+        phoneme_id_queue.emplace_back(std::move(sentence_codepoints), std::move(sentence_ids));
+        sentence_codepoints.clear();
+        sentence_ids.clear();
     }
 
+    return true;
+}
+
+bool Synthesizer::stream_encode_sentence(
+    std::vector<PhonemeId>& next_ids,
+    StreamState& state
+    #ifdef LIBPIPER_FULL_AUDIOCHUNK
+    , std::vector<int>& alignments
+    #endif
+) {
+    auto memoryInfo = Ort::MemoryInfo::CreateCpu(
+        OrtAllocatorType::OrtArenaAllocator, OrtMemType::OrtMemTypeDefault);
+
+    std::array<int64_t, 1> phoneme_id_lengths{static_cast<int64_t>(next_ids.size())};
+    std::array<float, 3> scales{this->options.noise_scale, this->options.length_scale,
+                                this->options.noise_w_scale};
+
+    std::vector<Ort::Value> input_tensors;
+    input_tensors.reserve((this->num_speakers > 1) ? 4 : 3);
+
+    const std::array<int64_t, 2> phoneme_ids_shape{1, static_cast<int64_t>(next_ids.size())};
+    input_tensors.emplace_back(Ort::Value::CreateTensor<int64_t>(
+        memoryInfo, next_ids.data(), next_ids.size(), phoneme_ids_shape.data(),
+        phoneme_ids_shape.size()));
+
+    constexpr static std::array<int64_t, 1> phoneme_id_lengths_shape{1};
+    input_tensors.emplace_back(Ort::Value::CreateTensor<int64_t>(
+        memoryInfo, phoneme_id_lengths.data(), phoneme_id_lengths.size(),
+        phoneme_id_lengths_shape.data(), phoneme_id_lengths_shape.size()));
+
+    constexpr static std::array<int64_t, 1> scales_shape{3};
+    input_tensors.emplace_back(Ort::Value::CreateTensor<float>(
+        memoryInfo, scales.data(), scales.size(), scales_shape.data(),
+        scales_shape.size()));
+
+    std::array<int64_t, 1> speaker_id{static_cast<int64_t>(this->options.speaker_id)};
+    constexpr static std::array<int64_t, 1> speaker_id_shape{1};
+    if (this->num_speakers > 1) {
+        input_tensors.emplace_back(Ort::Value::CreateTensor<int64_t>(
+            memoryInfo, speaker_id.data(), speaker_id.size(),
+            speaker_id_shape.data(), speaker_id_shape.size()));
+    }
+
+    static constexpr std::array<const char*, 4> input_names = {"input", "input_lengths",
+                                                               "scales", "sid"};
+
+    const auto output_names_strs = this->encoder_session->GetOutputNames();
+    std::vector<const char*> output_names;
+    output_names.reserve(output_names_strs.size());
+    for (const auto& name : output_names_strs) {
+        output_names.push_back(name.c_str());
+    }
+
+    auto output_tensors = this->encoder_session->Run(
+        Ort::RunOptions{nullptr}, input_names.data(), input_tensors.data(),
+        input_tensors.size(), output_names.data(), output_names.size());
+
+    if (output_tensors.empty() || !output_tensors.front().IsTensor()) {
+        return false;
+    }
+
+    const auto z_shape = output_tensors.front().GetTensorTypeAndShapeInfo().GetShape();
+    state.z_channels = z_shape[1];
+    state.z_frames = z_shape[2];
+    state.z = tensor_as_floats(output_tensors.front());
+
+    #ifdef LIBPIPER_FULL_AUDIOCHUNK
+    if (output_tensors.size() > 1) {
+        const auto alignments_shape = output_tensors[1].GetTensorTypeAndShapeInfo().GetShape();
+        const auto num_alignments = static_cast<std::size_t>(alignments_shape[alignments_shape.size() - 1]);
+        const auto alignments_values = tensor_as_floats(output_tensors[1]);
+
+        alignments.resize(num_alignments);
+        for (std::size_t i = 0; i < num_alignments; ++i) {
+            alignments[i] = static_cast<int>(alignments_values[i] * static_cast<float>(this->hop_length));
+        }
+    }
+    #endif
+
+    return true;
+}
+
+bool Synthesizer::stream_decode_chunk(
+    StreamState& state,
+    const int64_t start_frame,
+    int64_t& end_frame
+) {
+    const int64_t frames = state.z_frames;
+    const int64_t end = std::min(frames, start_frame + stream_next_chunk_frames(state));
+    const int64_t ctx_start = std::max<int64_t>(0, start_frame - STREAM_CONTEXT_FRAMES);
+    const int64_t ctx_end = std::min(frames, end + STREAM_CONTEXT_FRAMES);
+    const int64_t ctx_frames = ctx_end - ctx_start;
+
+    std::vector<float> z_chunk(static_cast<std::size_t>(state.z_channels * ctx_frames));
+    for (int64_t channel = 0; channel < state.z_channels; ++channel) {
+        const auto* row = state.z.data() + (channel * frames);
+        std::copy(row + ctx_start, row + ctx_end,
+                  z_chunk.begin() + (channel * ctx_frames));
+    }
+
+    auto memoryInfo = Ort::MemoryInfo::CreateCpu(
+        OrtAllocatorType::OrtArenaAllocator, OrtMemType::OrtMemTypeDefault);
+
+    std::vector<Ort::Value> input_tensors;
+    input_tensors.reserve((this->num_speakers > 1) ? 2 : 1);
+
+    const std::array<int64_t, 3> z_shape{1, state.z_channels, ctx_frames};
+    std::vector<Ort::Float16_t> z_chunk_f16;
+    if (this->stream_z_type == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16) {
+        z_chunk_f16.resize(z_chunk.size());
+        for (std::size_t i = 0; i < z_chunk.size(); ++i) {
+            z_chunk_f16[i] = Ort::Float16_t(z_chunk[i]);
+        }
+        input_tensors.emplace_back(Ort::Value::CreateTensor<Ort::Float16_t>(
+            memoryInfo, z_chunk_f16.data(), z_chunk_f16.size(), z_shape.data(),
+            z_shape.size()));
+    } else {
+        input_tensors.emplace_back(Ort::Value::CreateTensor<float>(
+            memoryInfo, z_chunk.data(), z_chunk.size(), z_shape.data(),
+            z_shape.size()));
+    }
+
+    std::array<int64_t, 1> speaker_id{static_cast<int64_t>(this->options.speaker_id)};
+    constexpr static std::array<int64_t, 1> speaker_id_shape{1};
+    if (this->num_speakers > 1) {
+        input_tensors.emplace_back(Ort::Value::CreateTensor<int64_t>(
+            memoryInfo, speaker_id.data(), speaker_id.size(),
+            speaker_id_shape.data(), speaker_id_shape.size()));
+    }
+
+    static constexpr std::array<const char*, 2> input_names = {"z", "sid"};
+    const auto output_names_strs = this->decoder_session->GetOutputNames();
+    const std::array<const char*, 1> output_names = {output_names_strs[0].c_str()};
+
+    const auto decode_start = std::chrono::steady_clock::now();
+    auto output_tensors = this->decoder_session->Run(
+        Ort::RunOptions{nullptr}, input_names.data(), input_tensors.data(),
+        input_tensors.size(), output_names.data(), output_names.size());
+    const auto decode_end = std::chrono::steady_clock::now();
+
+    state.seconds_per_frame =
+        std::chrono::duration<double>(decode_end - decode_start).count() /
+        static_cast<double>(ctx_frames);
+
+    if (output_tensors.empty() || !output_tensors.front().IsTensor()) {
+        return false;
+    }
+
+    const auto audio_shape = output_tensors.front().GetTensorTypeAndShapeInfo().GetShape();
+    const int64_t audio_len = audio_shape[audio_shape.size() - 1];
+    const auto audio_values = tensor_as_floats(output_tensors.front());
+
+    const int64_t offset = std::min(audio_len, (start_frame - ctx_start) * this->hop_length);
+    const int64_t count = std::min(audio_len - offset, (end - start_frame) * this->hop_length);
+    state.chunk_samples.assign(audio_values.data() + offset, audio_values.data() + offset + count);
+
+    if (!state.started) {
+        state.started = true;
+        state.start_time = decode_end;
+    }
+    state.audio_seconds += static_cast<double>(count) / static_cast<double>(this->sample_rate);
+
+    end_frame = end;
     return true;
 }
 

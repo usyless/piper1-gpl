@@ -1,15 +1,15 @@
 #pragma once
 
+#include <algorithm>
+#include <array>
+#include <chrono>
 #include <functional>
-#include <span>
-#include <stdbool.h>
-#include <stddef.h>
-#include <stdint.h>
-
 #include <map>
 #include <memory>
 #include <optional>
-#include <array>
+#include <span>
+#include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <string>
 #include <vector>
@@ -42,6 +42,7 @@ namespace piper {
     using PhonemeId = int64_t;
     using SpeakerId = int64_t;
     using PhonemeIdMap = std::map<Phoneme, std::vector<PhonemeId>>;
+    using MultiPhonemeIdMap = std::map<std::vector<Phoneme>, std::vector<PhonemeId>>;
 
     constexpr inline PhonemeId ID_PAD = 0; // interleaved
     constexpr inline PhonemeId ID_BOS = 1; // beginning of sentence
@@ -172,6 +173,8 @@ namespace piper {
         int sample_rate;
         SpeakerId num_speakers;
         PhonemeIdMap phoneme_id_map;
+        MultiPhonemeIdMap multi_phoneme_id_map;
+        std::vector<std::vector<Phoneme>> vowel_clusters;
         int hop_length = DEFAULT_HOP_LENGTH;
 
         SynthesizerOptions options;
@@ -187,10 +190,24 @@ namespace piper {
 
         // onnx
         std::unique_ptr<Ort::Session> session;
+        std::unique_ptr<Ort::Session> encoder_session;
+        std::unique_ptr<Ort::Session> decoder_session;
+        ONNXTensorElementDataType stream_z_type = ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
         Ort::SessionOptions session_options;
 
         // synthesize state
         using phoneme_id_queue_t = std::vector<std::pair<std::vector<Phoneme>, std::vector<PhonemeId>>>;
+
+        struct StreamState {
+            std::vector<float> z; // [channels x frames], row-major
+            int64_t z_channels{0};
+            int64_t z_frames{0};
+            std::vector<float> chunk_samples;
+            bool started{false};
+            std::chrono::steady_clock::time_point start_time{};
+            double audio_seconds{0.0};
+            double seconds_per_frame{0.0};
+        };
 
         Synthesizer(const Synthesizer&) = delete;
         Synthesizer& operator=(const Synthesizer&) = delete;
@@ -198,6 +215,10 @@ namespace piper {
         Synthesizer& operator=(Synthesizer&&) noexcept = delete;
 
         Synthesizer() = default;
+
+        inline bool is_streaming() const noexcept {
+            return encoder_session && decoder_session;
+        }
 
     private:
         /**
@@ -210,6 +231,20 @@ namespace piper {
         * \return true if success.
         */
         bool start(const std::string& text, phoneme_id_queue_t& phoneme_id_queue);
+
+        bool stream_encode_sentence(
+            std::vector<PhonemeId>& next_ids,
+            StreamState& state
+            #ifdef LIBPIPER_FULL_AUDIOCHUNK
+            , std::vector<int>& alignments
+            #endif
+        );
+
+        bool stream_decode_chunk(
+            StreamState& state,
+            int64_t start_frame,
+            int64_t& end_frame
+        );
     public:
 
         /**
@@ -254,6 +289,74 @@ namespace piper {
 
             if (phoneme_id_queue_size == 0) {
                 std::invoke(callback, AudioChunk{.is_last = true});
+                return true;
+            }
+
+            if (is_streaming()) {
+                StreamState stream{};
+                bool stopped = false;
+
+                for (std::size_t i = 0; i < phoneme_id_queue_size && !stopped; ++i) {
+                    auto& [next_phonemes, next_ids] = phoneme_id_queue[i];
+
+                    #ifdef LIBPIPER_FULL_AUDIOCHUNK
+                    std::vector<int> alignments;
+                    if (!stream_encode_sentence(next_ids, stream, alignments)) return false;
+                    #else
+                    if (!stream_encode_sentence(next_ids, stream)) return false;
+                    #endif
+
+                    const bool last_sentence = (i == (phoneme_id_queue_size - 1));
+                    if (stream.z_frames == 0) {
+                        if (last_sentence) {
+                            AudioChunk chunk{
+                                .sample_rate = this->sample_rate,
+                                .is_last = true,
+                                #ifdef LIBPIPER_FULL_AUDIOCHUNK
+                                .phonemes = next_phonemes,
+                                .phoneme_ids = next_ids,
+                                .alignments = std::move(alignments),
+                                #endif
+                            };
+                            std::invoke(callback, chunk);
+                        }
+                        phoneme_id_queue[i] = {};
+                        continue;
+                    }
+
+                    int64_t pos = 0;
+                    bool first_chunk_of_sentence = true;
+                    while (pos < stream.z_frames) {
+                        int64_t end_frame = 0;
+                        if (!stream_decode_chunk(stream, pos, end_frame)) return false;
+
+                        const bool is_last = last_sentence && (end_frame >= stream.z_frames);
+                        AudioChunk chunk{
+                            .samples = stream.chunk_samples,
+                            .sample_rate = this->sample_rate,
+                            .is_last = is_last,
+                            #ifdef LIBPIPER_FULL_AUDIOCHUNK
+                            .phonemes = first_chunk_of_sentence ? std::span<const Phoneme>{next_phonemes} : std::span<const Phoneme>{},
+                            .phoneme_ids = first_chunk_of_sentence ? std::span<const PhonemeId>{next_ids} : std::span<const PhonemeId>{},
+                            .alignments = first_chunk_of_sentence ? std::move(alignments) : std::vector<int>{},
+                            #endif
+                        };
+                        first_chunk_of_sentence = false;
+                        pos = end_frame;
+
+                        if constexpr (std::is_convertible_v<std::invoke_result_t<F&, const AudioChunk&>, bool>) {
+                            if (!std::invoke(callback, chunk)) {
+                                stopped = true;
+                                break;
+                            }
+                        } else {
+                            std::invoke(callback, chunk);
+                        }
+                    }
+
+                    phoneme_id_queue[i] = {};
+                }
+
                 return true;
             }
 
