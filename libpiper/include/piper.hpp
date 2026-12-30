@@ -360,7 +360,7 @@ namespace piper {
                 return true;
             }
 
-            auto memoryInfo = Ort::MemoryInfo::CreateCpu(OrtAllocatorType::OrtArenaAllocator, OrtMemType::OrtMemTypeDefault);
+            auto memoryInfo = Ort::MemoryInfo::CreateCpu(OrtAllocatorType::OrtDeviceAllocator, OrtMemType::OrtMemTypeDefault);
 
             std::vector<Ort::Value> input_tensors;
             input_tensors.reserve((this->num_speakers > 1) ? 5 : 4);

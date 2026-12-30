@@ -240,6 +240,10 @@ bool Synthesizer::start(const std::string& text, phoneme_id_queue_t& phoneme_id_
             terminator_str = ": ";
         } else if (terminator == CLAUSE_SEMICOLON) {
             terminator_str = "; ";
+        } else if ((terminator & CLAUSE_TYPE_SENTENCE) != CLAUSE_TYPE_SENTENCE) {
+            // Not a sentence boundary, for example a dot that espeak-ng read as the
+            // end of an abbreviation ("Mr.", "Dr."): keep the words apart
+            terminator_str = " ";
         }
 
         sentence_phonemes[current_idx] += terminator_str;
@@ -390,7 +394,7 @@ bool Synthesizer::stream_encode_sentence(
     #endif
 ) {
     auto memoryInfo = Ort::MemoryInfo::CreateCpu(
-        OrtAllocatorType::OrtArenaAllocator, OrtMemType::OrtMemTypeDefault);
+        OrtAllocatorType::OrtDeviceAllocator, OrtMemType::OrtMemTypeDefault);
 
     std::array<int64_t, 1> phoneme_id_lengths{static_cast<int64_t>(next_ids.size())};
     std::array<float, 3> scales{this->options.noise_scale, this->options.length_scale,
@@ -480,7 +484,7 @@ bool Synthesizer::stream_decode_chunk(
     }
 
     auto memoryInfo = Ort::MemoryInfo::CreateCpu(
-        OrtAllocatorType::OrtArenaAllocator, OrtMemType::OrtMemTypeDefault);
+        OrtAllocatorType::OrtDeviceAllocator, OrtMemType::OrtMemTypeDefault);
 
     std::vector<Ort::Value> input_tensors;
     input_tensors.reserve((this->num_speakers > 1) ? 2 : 1);
