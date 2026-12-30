@@ -115,7 +115,7 @@ if (LIBPIPER_USE_BUNDLED_ONNXRUNTIME)
 # Look for onnxruntime files in <root>/lib
 if(NOT DEFINED ONNXRUNTIME_DIR)
     if(NOT DEFINED ONNXRUNTIME_VERSION)
-        set(ONNXRUNTIME_VERSION "1.25.1")
+        set(ONNXRUNTIME_VERSION "1.32.0")
     endif()
 
     if(WIN32)
